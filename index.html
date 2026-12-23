@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ReconcilePay</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font:14px/1.45 system-ui,sans-serif;background:#f2f1f8;color:#1c1535}
+header{background:#2b0f6b;color:#fff;padding:12px 18px}header small{display:block;color:#ff8fb1}
+.sim{background:#fff3cd;color:#664d03;padding:6px 18px;font-size:12px}
+main{max-width:1250px;margin:auto;padding:12px;display:grid;gap:12px}
+.card{background:#fff;border-radius:10px;padding:12px;box-shadow:0 1px 4px #0002}h3{margin:0 0 8px;font-size:15px}
+.row{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+select,input[type=number]{padding:6px;border:1px solid #ccd;border-radius:6px}input[type=number]{width:80px}
+button{background:#2b0f6b;color:#fff;border:0;border-radius:6px;padding:7px 11px;cursor:pointer;font-size:13px}
+button.g{background:#e0245e}button.l{background:#e6e3f5;color:#2b0f6b}
+.nodes{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px}
+.b{display:inline-block;padding:1px 9px;border-radius:10px;color:#fff;font-size:11px}
+.ONLINE,.CONFIRMED{background:#198754}.PARTITIONED,.PENDING,.INITIATED{background:#e08a00}.CRASHED,.FAILED{background:#c0392b}.REVERSED{background:#6c757d}.CONFLICT{background:#7a1fa2}.MISSING{background:#bbb}
+table{width:100%;border-collapse:collapse;font-size:12px}td,th{padding:3px 5px;border-top:1px solid #eee;text-align:left}
+.m{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px}.m div{background:#f6f4fd;border-radius:8px;padding:8px}.m b{display:block;font-size:20px}
+.bad{color:#c0392b}.ok{color:#198754}#log{max-height:200px;overflow:auto;font:12px monospace;white-space:pre-wrap}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:12px}@media(max-width:800px){.two{grid-template-columns:1fr}}
+</style></head><body>
+<header><b>ReconcilePay</b> · fault-tolerant payment reconciliation<small>INVENTRA 2026 · PS-02 · Prototype</small></header>
+<div class="sim">SIMULATION: fictional accounts only; no real payments. Nodes are separate in-browser objects, each with its own durable log, that exchange events only while linked.</div>
+<main>
+<section class="card"><h3>Controls</h3>
+<div class="row">Mode <select id="mode" onchange="setMode(this.value)"><option value="safe">ReconcilePay (idempotent + verified)</option><option value="naive">Naive baseline (no safeguards)</option></select>
+<label><input type="checkbox" id="dl" onchange="delayTicks=this.checked?8:1"> Delay confirmations</label>
+<button class="g" onclick="demo()">▶ Run full demo</button><button class="l" onclick="resetAll()">Reset</button></div>
+<div class="row" style="margin-top:8px">Pay on <select id="pn"><option>N1</option><option>N2</option><option>N3</option></select>
+<select id="pf"><option>Alice</option><option>Bob</option></select> → <select id="pt"><option>ShopX</option><option>ShopY</option></select>
+<input type="number" id="pa" value="100" min="1">
+<button onclick="manual()">Pay</button><button onclick="replay()">Replay last request</button><button onclick="burst(20)">20 concurrent payments</button>
+<button class="l" onclick="reverseLast()">Reverse last confirmed</button><button class="l" onclick="injectConflict()">Inject conflicting verdict</button>
+<button class="g" onclick="reconcile()">Reconcile now</button></div></section>
+<section class="nodes" id="nodes"></section>
+<section class="card"><h3>Metrics (measured from the current run)</h3><div class="m" id="met"></div>
+<div class="row" style="margin-top:8px"><button class="l" onclick="copyReport()">Copy metrics report</button><span id="cpmsg"></span></div></section>
+<div class="two"><section class="card"><h3>Transaction status per node</h3><div style="max-height:300px;overflow:auto"><table id="mx"></table></div></section>
+<section class="card"><h3>Reconciliation report and review queue</h3><div id="rep">No reconciliation run yet.</div></section></div>
+<section class="card"><h3>Audit trail</h3><div id="log"></div></section>
+</main>
+<script>
+const ACC=['Alice','Bob','ShopX','ShopY'],START=1000,$=id=>document.getElementById(id);
+const LIVE=['PENDING','INITIATED','CONFLICT'];
+let mode='safe',tick=0,clock=0,seq=0,naiveCtr=0,reqCtr=0,delayTicks=1,lastReq=null,accepted,nodes,logs,report,batch='',demoRun=0;
+function resetAll(){demoRun++;nodes=['N1','N2','N3'].map(id=>({id,up:true,linked:true,wal:[],ids:new Set(),seen:{}}));accepted=new Set();logs=[];report='No reconciliation run yet.';tick=0;lastReq=null;batch='';render()}
+const log=m=>{logs.unshift(`[t${tick}] ${m}`);if(logs.length>250)logs.pop()};
+const nd=id=>nodes.find(n=>n.id===id);
+function emit(n,e){e.id=n.id+':'+(++seq);e.tick=tick;e.ts=++clock;e.by=n.id;n.wal.push(e);n.ids.add(e.id)}
+function derive(ev){const tx={};
+ for(const e of ev){const t=tx[e.tx]??={id:e.tx,types:new Set()};t.types.add(e.type);
+  if(e.type==='INIT'&&!t.from)Object.assign(t,{from:e.from,to:e.to,amt:e.amt,req:e.req,ts:e.ts,tick:e.tick});
+  if(e.type==='CONFIRM')t.ct=Math.min(t.ct??1e9,e.tick)}
+ const bal={},hold={};ACC.forEach(a=>{bal[a]=START;hold[a]=0});
+ const list=Object.values(tx).filter(t=>t.from).sort((a,b)=>a.ts-b.ts||(a.id<b.id?-1:1));
+ for(const t of list){const y=t.types;t.state=y.has('REVERSE')?'REVERSED':y.has('CONFIRM')&&y.has('FAIL')?'CONFLICT':y.has('CONFIRM')?'CONFIRMED':y.has('FAIL')?'FAILED':y.has('PENDING')?'PENDING':y.has('REJECT')?'FAILED':'INITIATED';
+  if(t.state==='CONFIRMED'){bal[t.from]-=t.amt;bal[t.to]+=t.amt}else if(LIVE.includes(t.state))hold[t.from]+=t.amt}
+ return{tx,list,bal,avail:Object.fromEntries(ACC.map(a=>[a,bal[a]-hold[a]]))}}
+function pay(nid,from,to,amt,req){const n=nd(nid);
+ if(!n.up){log(`${nid} is down: ${req} not accepted`);return}
+ const d=derive(n.wal),tid=mode==='safe'?req:req+'#'+(++naiveCtr);
+ if(mode==='safe'&&d.tx[tid]?.from){log(`${nid}: repeat of ${req} ignored (already ${d.tx[tid].state})`);return}
+ accepted.add(tid);const b={tx:tid,from,to,amt,req};emit(n,{type:'INIT',...b});
+ if(mode==='naive'){emit(n,{type:'CONFIRM',tx:tid});log(`${nid}: ${from}→${to} ${amt} acknowledged as final locally (${tid})`);return}
+ if(d.avail[from]<amt){emit(n,{type:'REJECT',tx:tid});log(`${nid}: ${req} rejected locally, insufficient funds`);return}
+ emit(n,{type:'PENDING',tx:tid});log(`${nid}: ${from}→${to} ${amt} accepted, PENDING until verified (${req})`)}
+function sync(list){const all=new Map();list.forEach(n=>n.wal.forEach(e=>all.set(e.id,e)));
+ list.forEach(n=>all.forEach(e=>{if(!n.ids.has(e.id)){n.wal.push(e);n.ids.add(e.id)}}))}
+const reach=()=>nodes.filter(n=>n.up&&n.linked);
+function verify(force){const p=nodes[2];if(mode!=='safe'||!p.up||!p.linked)return;const d=derive(p.wal);
+ for(const t of d.list){if(t.state!=='PENDING')continue;p.seen[t.id]??=tick;if(!force&&tick-p.seen[t.id]<delayTicks)continue;
+  if(d.bal[t.from]>=t.amt){d.bal[t.from]-=t.amt;d.bal[t.to]+=t.amt;emit(p,{type:'CONFIRM',tx:t.id});log(`N3 verified ${t.id}: CONFIRMED`)}
+  else{emit(p,{type:'FAIL',tx:t.id,why:'insufficient confirmed funds'});log(`N3 rejected ${t.id}: insufficient confirmed funds`)}}}
+function step(){tick++;sync(reach());verify(false);sync(reach());render()}
+function manual(){const r='REQ-'+(++reqCtr);lastReq={n:$('pn').value,f:$('pf').value,t:$('pt').value,a:+$('pa').value,r};pay(lastReq.n,lastReq.f,lastReq.t,lastReq.a,r);render()}
+function replay(){if(!lastReq){log('Nothing to replay yet');return render()}const q=lastReq;const alt=nodes.find(n=>n.id!==q.n&&n.up)?.id||q.n;
+ log(`REPLAY of ${q.r}: sent again to ${q.n} and also to ${alt}`);pay(q.n,q.f,q.t,q.a,q.r);pay(alt,q.f,q.t,q.a,q.r);render()}
+function burst(k){const t0=performance.now(),up=nodes.filter(n=>n.up);if(!up.length)return;
+ for(let i=0;i<k;i++){const r='REQ-'+(++reqCtr),n=up[Math.random()*up.length|0].id,f=['Alice','Bob'][Math.random()*2|0],t=['ShopX','ShopY'][Math.random()*2|0],a=50+(Math.random()*350|0);lastReq={n,f,t,a,r};pay(n,f,t,a,r)}
+ const ms=performance.now()-t0;batch=`Last batch: ${k} payments accepted in ${ms.toFixed(1)} ms (${(k/Math.max(ms,.01)*1000|0)}/s, in-browser)`;render()}
+function truth(){const m=new Map();nodes.forEach(n=>n.wal.forEach(e=>m.set(e.id,e)));return derive([...m.values()])}
+function reverseLast(){const t=[...truth().list].reverse().find(t=>t.state==='CONFIRMED'),n=nodes.find(n=>n.up);
+ if(!t||!n)return log('No confirmed payment to reverse');emit(n,{type:'REVERSE',tx:t.id});log(`${n.id}: REVERSED ${t.id}`);render()}
+function injectConflict(){const t=[...truth().list].reverse().find(t=>t.state==='CONFIRMED'),n=nodes.find(n=>n.up&&n.ids.size);
+ if(!t||!n)return log('No confirmed payment available');emit(n,{type:'FAIL',tx:t.id,why:'merchant node disagrees'});log(`${n.id} reports FAILED for ${t.id} while another node confirmed it`);render()}
+function reconcile(){const t0=performance.now(),live=reach();const rows=[],down=nodes.filter(n=>!live.includes(n)).map(n=>n.id);
+ const before=live.map(n=>derive(n.wal));sync(live);verify(true);sync(live);
+ live.forEach((n,i)=>{const d=derive(n.wal);d.list.forEach(t=>{const s=before[i].tx[t.id]?.state||'MISSING';if(s!==t.state)rows.push(`${t.id}: ${n.id} showed ${s} → ${t.state}`)})});
+ const T=truth(),bad=T.list.filter(t=>t.state==='CONFLICT'),ms=(performance.now()-t0).toFixed(1);
+ report=`<p><b>Run at t${tick}</b> (${ms} ms). Reconciled: ${live.map(n=>n.id).join(', ')||'none'}.${down.length?` <span class="bad">Not reachable: ${down.join(', ')}.</span>`:''}</p>`+
+  `<p>${rows.length} ${rows.length==1?'discrepancy':'discrepancies'} resolved${mode==='naive'?' (baseline only merges logs; no verification)':''}:</p><div style="max-height:130px;overflow:auto;font:12px monospace">${rows.slice(0,40).join('<br>')||'none'}</div>`+
+  `<p><b>Unresolved / review queue:</b> ${bad.length?bad.map(t=>`<span class="b CONFLICT">${t.id}</span> confirmed and failed in different places`).join('<br>'):'<span class="ok">none</span>'}</p>`;
+ log(`Reconciliation: ${rows.length} discrepancies resolved, ${bad.length} unresolved`);render()}
+function toggleLink(id){const n=nd(id);n.linked=!n.linked;log(`${id} ${n.linked?'reconnected to the network':'DISCONNECTED (partition); still accepts local requests'}`);render()}
+function toggleCrash(id){const n=nd(id);if(n.up){n.up=false;n.seen={};log(`${id} CRASHED (memory lost, log kept on disk)`)}else{n.up=true;log(`${id} restarted; recovered ${n.wal.length} events from its log`)}render()}
+function setMode(m){mode=m;resetAll()}
+const w=ms=>new Promise(r=>setTimeout(r,ms));
+async function demo(){resetAll();const id=demoRun;const S=async ms=>{await w(ms);return id===demoRun};
+ log('=== DEMO: concurrency, partition, replay, delay, crash, reconcile ===');burst(12);if(!await S(2500))return;
+ toggleLink('N2');pay('N2','Alice','ShopX',300,'REQ-D1');pay('N2','Bob','ShopY',200,'REQ-D2');burst(6);if(!await S(1500))return;
+ lastReq={n:'N1',f:'Bob',t:'ShopX',a:120,r:'REQ-D3'};pay('N1','Bob','ShopX',120,'REQ-D3');replay();if(!await S(1500))return;
+ $('dl').checked=true;delayTicks=8;pay('N1','Alice','ShopY',90,'REQ-D4');if(!await S(2000))return;
+ toggleCrash('N3');if(!await S(1500))return;toggleCrash('N3');if(!await S(1500))return;
+ toggleLink('N2');$('dl').checked=false;delayTicks=1;reconcile();log('=== DEMO END ===')}
+function metrics(){const T=truth(),grp={};T.list.forEach(t=>{if(LIVE.includes(t.state)||t.state==='CONFIRMED')(grp[t.req]??=[]).push(t)});
+ const dup=Object.values(grp).reduce((s,a)=>s+Math.max(0,a.length-1),0),neg=ACC.filter(a=>T.bal[a]<0).length;
+ let div=0,bm=0;nodes.forEach(n=>{const d=derive(n.wal);T.list.forEach(t=>{if((d.tx[t.id]?.state||'MISSING')!==t.state)div++});ACC.forEach(a=>{if(d.bal[a]!==T.bal[a])bm++})});
+ const all=new Set(nodes.flatMap(n=>[...n.ids]));const lost=[...accepted].filter(id=>!T.tx[id]).length;
+ const lat=T.list.filter(t=>t.ct!=null).map(t=>t.ct-t.tick),al=lat.length?(lat.reduce((a,b)=>a+b,0)/lat.length).toFixed(1):'-';
+ const sum=ACC.reduce((s,a)=>s+T.bal[a],0);
+ return{dup,neg,div,bm,lost,unres:T.list.filter(t=>t.state==='CONFLICT').length,pend:T.list.filter(t=>t.state==='PENDING').length,total:T.list.length,al,sum,conf:T.list.filter(t=>t.state==='CONFIRMED').length}}
+function render(){const M=metrics(),c=(v,bad)=>v>0&&bad?'bad':'ok';
+ $('nodes').innerHTML=nodes.map(n=>{const d=derive(n.wal),st=!n.up?'CRASHED':n.linked?'ONLINE':'PARTITIONED';
+  return`<div class="card"><h3>${n.id} <span class="b ${st}">${st}</span> <small>log: ${n.wal.length} events</small></h3>
+  <table>${ACC.map(a=>`<tr><td>${a}</td><td>available <b>${d.avail[a]}</b></td><td>confirmed ${d.bal[a]}</td></tr>`).join('')}</table>
+  <div class="row" style="margin-top:6px"><button class="l" onclick="toggleLink('${n.id}')">${n.linked?'Disconnect':'Reconnect'}</button><button class="l" onclick="toggleCrash('${n.id}')">${n.up?'Crash':'Restart'}</button></div></div>`}).join('');
+ $('met').innerHTML=[['Duplicate debits/credits',M.dup,1],['Negative balances',M.neg,1],['Node views differing from truth',M.div,1],['Balance mismatches across nodes',M.bm,1],['Lost accepted records',M.lost,1],['Unresolved (review)',M.unres,1]].map(([l,v,b])=>`<div>${l}<b class="${c(v,b)}">${v}</b></div>`).join('')+
+  `<div>Payments: confirmed / pending / total<b>${M.conf} / ${M.pend} / ${M.total}</b></div><div>Avg confirm latency (ticks)<b>${M.al}</b></div><div>Money conserved (4000)<b class="${M.sum===4000?'ok':'bad'}">${M.sum===4000?'yes':'NO'}</b></div><div style="grid-column:1/-1">${batch}</div>`;
+ const T=truth();$('mx').innerHTML='<tr><th>Tx</th><th>Payment</th>'+nodes.map(n=>`<th>${n.id}</th>`).join('')+'<th>Truth</th></tr>'+[...T.list].reverse().slice(0,30).map(t=>`<tr><td>${t.id}</td><td>${t.from}→${t.to} ${t.amt}</td>${nodes.map(n=>{const s=derive(n.wal).tx[t.id]?.state||'MISSING';return`<td><span class="b ${s}">${s}</span></td>`}).join('')}<td><span class="b ${t.state}">${t.state}</span></td></tr>`).join('');
+ $('rep').innerHTML=report;$('log').textContent=logs.join('\n');window._M=M}
+function copyReport(){const M=metrics(),s=`ReconcilePay metrics (mode: ${mode}, tick ${tick})\nPayments total ${M.total}, confirmed ${M.conf}, pending ${M.pend}\nDuplicate debits/credits: ${M.dup}\nNegative balances: ${M.neg}\nNode views differing from truth: ${M.div}\nBalance mismatches across nodes: ${M.bm}\nLost accepted records: ${M.lost}\nUnresolved: ${M.unres}\nAvg confirm latency (ticks): ${M.al}\nMoney conserved: ${M.sum===4000}\n${batch}`;
+ const ta=document.createElement('textarea');ta.value=s;document.body.appendChild(ta);ta.select();try{navigator.clipboard.writeText(s)}catch(_){document.execCommand('copy')}ta.remove();$('cpmsg').textContent='Copied';setTimeout(()=>$('cpmsg').textContent='',1500)}
+resetAll();setInterval(step,700);
+</script></body></html>
